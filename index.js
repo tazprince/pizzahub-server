@@ -2,11 +2,25 @@ import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
 import cors from "cors";
 import dotenv from "dotenv";
+import multer from "multer";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 dotenv.config();
-
 const app = express();
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+  },
+  fileFilter: (req, file, cb) => {
+    if (!file.mimetype.startsWith("image/")) {
+      return cb(new Error("Only image files are allowed"));
+    }
+
+    cb(null, true);
+  },
+});
 
 const PORT = process.env.PORT || 8000;
 
@@ -634,7 +648,6 @@ app.patch(
   },
 );
 
-
 /* ================================
    VENDOR DASHBOARD STATISTICS
 ================================ */
@@ -725,7 +738,6 @@ app.get(
   },
 );
 
-
 /* ================================
    CUSTOMER DASHBOARD STATISTICS
 ================================ */
@@ -794,7 +806,6 @@ app.get(
   },
 );
 
-
 // Admin: Get Menu Items for Review
 app.get(
   "/api/admin/menu",
@@ -829,8 +840,6 @@ app.get(
   },
 );
 
-
-
 /* ================================
    ORDER APIs
 ================================ */
@@ -842,12 +851,8 @@ app.post(
   verifyRole("customer"),
   async (req, res) => {
     try {
-      const {
-        menuItemId,
-        deliveryDate,
-        deliveryAddress,
-        customerMessage,
-      } = req.body;
+      const { menuItemId, deliveryDate, deliveryAddress, customerMessage } =
+        req.body;
 
       if (
         !menuItemId ||
@@ -937,7 +942,6 @@ app.post(
   },
 );
 
-
 // 2. GET CUSTOMER'S OWN ORDERS
 app.get(
   "/api/customer/orders",
@@ -1011,7 +1015,6 @@ app.get(
   },
 );
 
-
 // 3. GET VENDOR'S CUSTOMER ORDERS
 app.get(
   "/api/vendor/orders",
@@ -1040,7 +1043,6 @@ app.get(
     }
   },
 );
-
 
 // 4. ACCEPT OR REJECT ORDER - Vendor Only
 app.patch(
@@ -1096,7 +1098,6 @@ app.patch(
   },
 );
 
-
 // 5. CANCEL ORDER - Customer Only
 app.patch(
   "/api/orders/:id/cancel",
@@ -1143,7 +1144,6 @@ app.patch(
     }
   },
 );
-
 
 /* ================================
    VENDOR DASHBOARD STATISTICS
@@ -1216,7 +1216,6 @@ app.get(
   },
 );
 
-
 /* ================================
    CUSTOMER DASHBOARD STATISTICS
 ================================ */
@@ -1279,8 +1278,187 @@ app.get(
   },
 );
 
+// Admin: Get All Users
+app.get(
+  "/api/admin/users",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const users = await db
+        .collection("user")
+        .find(
+          {},
+          {
+            projection: {
+              name: 1,
+              email: 1,
+              image: 1,
+              role: 1,
+              isBlocked: 1,
+              businessName: 1,
+              subscriptionPlan: 1,
+              createdAt: 1,
+            },
+          },
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
 
+      res.send({
+        success: true,
+        total: users.length,
+        users,
+      });
+    } catch (error) {
+      console.error("Admin users error:", error);
+      res.status(500).send({
+        message: "Failed to load users",
+      });
+    }
+  },
+);
 
+// Admin: Block or Unblock User
+app.patch(
+  "/api/admin/users/:id/status",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { isBlocked } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          message: "Invalid user ID",
+        });
+      }
+
+      if (typeof isBlocked !== "boolean") {
+        return res.status(400).send({
+          message: "isBlocked must be true or false",
+        });
+      }
+
+      const usersCollection = db.collection("user");
+      const targetUser = await usersCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!targetUser) {
+        return res.status(404).send({
+          message: "User not found",
+        });
+      }
+
+      if (targetUser._id.toString() === req.user._id.toString()) {
+        return res.status(403).send({
+          message: "You cannot block yourself",
+        });
+      }
+
+      if (targetUser.role === "admin") {
+        return res.status(403).send({
+          message: "You cannot block another admin",
+        });
+      }
+
+      await usersCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            isBlocked,
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      res.send({
+        success: true,
+        message: isBlocked
+          ? "User blocked successfully"
+          : "User unblocked successfully",
+      });
+    } catch (error) {
+      console.error("User status update error:", error);
+      res.status(500).send({
+        message: "Failed to update user status",
+      });
+    }
+  },
+);
+
+// Admin: Dashboard Statistics
+app.get(
+  "/api/admin/dashboard-stats",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const usersCollection = db.collection("user");
+      const menuCollection = db.collection("menuItems");
+      const ordersCollection = db.collection("orders");
+
+      const [
+        totalUsers,
+        totalVendors,
+        totalCustomers,
+        blockedUsers,
+        totalMenuItems,
+        pendingMenuItems,
+        approvedMenuItems,
+        rejectedMenuItems,
+        totalOrders,
+        pendingOrders,
+        acceptedOrders,
+        rejectedOrders,
+        cancelledOrders,
+      ] = await Promise.all([
+        usersCollection.countDocuments(),
+        usersCollection.countDocuments({ role: "vendor" }),
+        usersCollection.countDocuments({ role: "customer" }),
+        usersCollection.countDocuments({ isBlocked: true }),
+
+        menuCollection.countDocuments(),
+        menuCollection.countDocuments({ status: "pending" }),
+        menuCollection.countDocuments({ status: "approved" }),
+        menuCollection.countDocuments({ status: "rejected" }),
+
+        ordersCollection.countDocuments(),
+        ordersCollection.countDocuments({ status: "pending" }),
+        ordersCollection.countDocuments({ status: "accepted" }),
+        ordersCollection.countDocuments({ status: "rejected" }),
+        ordersCollection.countDocuments({ status: "cancelled" }),
+      ]);
+
+      res.send({
+        success: true,
+        stats: {
+          totalUsers,
+          totalVendors,
+          totalCustomers,
+          blockedUsers,
+          totalMenuItems,
+          pendingMenuItems,
+          approvedMenuItems,
+          rejectedMenuItems,
+          totalOrders,
+          pendingOrders,
+          acceptedOrders,
+          rejectedOrders,
+          cancelledOrders,
+        },
+      });
+    } catch (error) {
+      console.error("Admin dashboard stats error:", error);
+
+      res.status(500).send({
+        message: "Failed to load admin dashboard statistics",
+      });
+    }
+  },
+);
 
 // Admin: Approve or Reject Menu Item
 app.patch(
@@ -1377,6 +1555,128 @@ app.patch(
 
       res.status(500).send({
         message: "Failed to review menu item",
+      });
+    }
+  },
+);
+
+// Update Own Profile
+app.patch("/api/profile", verifyToken, async (req, res) => {
+  try {
+    const { name, image, businessName } = req.body;
+
+    if (!name || typeof name !== "string" || name.trim().length < 2) {
+      return res.status(400).send({
+        message: "Name must contain at least 2 characters",
+      });
+    }
+
+    if (image && typeof image !== "string") {
+      return res.status(400).send({
+        message: "Invalid profile image",
+      });
+    }
+
+    const updateData = {
+      name: name.trim(),
+      updatedAt: new Date(),
+    };
+
+    if (image !== undefined) {
+      updateData.image = image.trim();
+    }
+
+    if (req.user.role === "vendor" && businessName !== undefined) {
+      if (typeof businessName !== "string" || businessName.trim().length < 2) {
+        return res.status(400).send({
+          message: "Business name must contain at least 2 characters",
+        });
+      }
+
+      updateData.businessName = businessName.trim();
+    }
+
+    await db
+      .collection("user")
+      .updateOne({ _id: req.user._id }, { $set: updateData });
+
+    const updatedUser = await db.collection("user").findOne(
+      { _id: req.user._id },
+      {
+        projection: {
+          name: 1,
+          email: 1,
+          image: 1,
+          role: 1,
+          businessName: 1,
+          subscriptionPlan: 1,
+        },
+      },
+    );
+
+    res.send({
+      success: true,
+      message: "Profile updated successfully",
+      user: updatedUser,
+    });
+  } catch (error) {
+    console.error("Profile update error:", error);
+    res.status(500).send({
+      message: "Failed to update profile",
+    });
+  }
+});
+
+// Vendor: Upload Image to ImgBB
+app.post(
+  "/api/upload-image",
+  verifyToken,
+  verifyRole("vendor"),
+  upload.single("image"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).send({
+          message: "Please select an image",
+        });
+      }
+
+      if (!process.env.IMGBB_API_KEY) {
+        return res.status(500).send({
+          message: "Image upload service is not configured",
+        });
+      }
+
+      // Upload image directly to ImgBB
+      const imageFormData = new FormData();
+      imageFormData.append("image", selectedImage);
+
+      const uploadRes = await fetch(
+        `https://api.imgbb.com/1/upload?key=${process.env.NEXT_PUBLIC_IMGBB_API_KEY}`,
+        {
+          method: "POST",
+          body: imageFormData,
+        },
+      );
+
+      const uploadData = await uploadRes.json();
+
+      if (!uploadRes.ok || !uploadData.success) {
+        throw new Error(uploadData.error?.message || "Image upload failed");
+      }
+
+      const imageUrl = uploadData.data.display_url;
+
+      res.send({
+        success: true,
+        message: "Image uploaded successfully",
+        imageUrl: result.data.display_url,
+      });
+    } catch (error) {
+      console.error("ImgBB upload error:", error);
+
+      res.status(500).send({
+        message: "Failed to upload image",
       });
     }
   },
