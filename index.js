@@ -46,7 +46,11 @@ app.use(
 
 app.use(async (req, res, next) => {
   try {
-    await connectToMongoDB();
+    const database = await connectToMongoDB();
+
+    console.log("DATABASE CONNECTED:", !!database);
+    console.log("DB VARIABLE:", !!db);
+
     next();
   } catch (error) {
     console.error("Database middleware error:", error);
