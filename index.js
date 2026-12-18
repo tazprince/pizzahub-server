@@ -1513,6 +1513,7 @@ app.patch(
       }
 
       // Free plan: maximum 3 active approved items
+      //over 3 items need to subscription
       if (status === "approved") {
         const vendor = await db.collection("user").findOne({
           _id: new ObjectId(menuItem.vendorId),
