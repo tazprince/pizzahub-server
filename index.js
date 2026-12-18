@@ -629,7 +629,7 @@ app.patch(
         if (activeCount >= 3) {
           return res.status(403).send({
             message:
-              "Free plan allows only 3 active menu items. Upgrade to Premium for unlimited items.",
+              "Free plan allows only 3 active menu items. Upgrade to Premium for unlimited items",
           });
         }
       }
@@ -1776,6 +1776,8 @@ app.post(
 /* ================================
    STRIPE PAYMENT VERIFICATION
 ================================ */
+
+//verification added
 
 app.post(
   "/api/vendor/verify-payment",
