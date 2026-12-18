@@ -1699,6 +1699,7 @@ app.post(
 /* ================================
    STRIPE CHECKOUT SESSION
 ================================ */
+//session check
 
 app.post(
   "/api/vendor/create-checkout-session",
