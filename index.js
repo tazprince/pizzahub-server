@@ -36,7 +36,13 @@ app.use(
   }),
 );
 
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    },
+  }),
+);
 
 const client = new MongoClient(process.env.MONGODB_URI);
 
@@ -1877,20 +1883,24 @@ app.post(
         });
       }
 
-      // 5. Save transaction (idempotent)
-      const transaction = await db.collection("transactions").updateOne(
+      // 5. Save transaction (duplicate-safe)
+      await db.collection("transactions").updateOne(
         { stripeSessionId: session.id },
         {
           $setOnInsert: {
-            stripeSessionId: session.id,
-            paymentIntentId: session.payment_intent,
-            userId: vendorId,
-            customerEmail,
-            amountTotal: session.amount_total,
+            vendorId: vendorId,
+            plan: "premium",
+            amount: session.amount_total / 100,
             currency: session.currency,
-            paymentStatus: session.payment_status,
-            productName: "PizzaHub Premium Lifetime",
+            stripeSessionId: session.id,
+            stripeSubscriptionId: session.subscription || null,
+            status: "completed",
             createdAt: new Date(),
+
+            // Additional information
+            paymentIntentId: session.payment_intent,
+            customerEmail,
+            productName: "PizzaHub Premium Lifetime",
           },
         },
         { upsert: true },
@@ -1924,6 +1934,119 @@ app.post(
     }
   },
 );
+
+// Stripe Webhook
+app.post("/api/stripe-webhook", async (req, res) => {
+  const signature = req.headers["stripe-signature"];
+
+  let event;
+
+  // 1. Verify Stripe signature
+  try {
+    if (!req.rawBody || !signature) {
+      return res.status(400).send("Missing webhook body or signature");
+    }
+
+    event = stripe.webhooks.constructEvent(
+      req.rawBody,
+      signature,
+      process.env.STRIPE_WEBHOOK_SECRET,
+    );
+  } catch (error) {
+    console.error("Webhook Signature Error:", error.message);
+    return res.status(400).send(`Webhook Error: ${error.message}`);
+  }
+
+  try {
+    // 2. Handle successful Checkout
+    if (event.type === "checkout.session.completed") {
+      const session = event.data.object;
+
+      if (
+        session.payment_status !== "paid" ||
+        session.mode !== "payment" ||
+        session.metadata?.plan !== "premium"
+      ) {
+        return res.send({ received: true });
+      }
+
+      const userId = session.metadata.userId;
+
+      const customerEmail =
+        session.customer_details?.email || session.customer_email;
+
+      if (!userId || !customerEmail) {
+        return res.status(400).send("Missing customer information");
+      }
+
+      // 3. Verify purchased Price ID
+      const lineItems = await stripe.checkout.sessions.listLineItems(
+        session.id,
+        { limit: 10 },
+      );
+
+      const validProduct = lineItems.data.some(
+        (item) => item.price?.id === process.env.STRIPE_PRICE_ID,
+      );
+
+      if (!validProduct) {
+        return res.status(400).send("Invalid Premium product");
+      }
+
+      // 4. Find the correct vendor
+      const vendor = await db.collection("user").findOne({
+        email: customerEmail,
+      });
+
+      if (
+        !vendor ||
+        vendor._id.toString() !== userId ||
+        vendor.email.toLowerCase() !== customerEmail.toLowerCase()
+      ) {
+        return res.status(400).send("Vendor verification failed");
+      }
+
+      // 5. Save transaction (duplicate-safe)
+      await db.collection("transactions").updateOne(
+        { stripeSessionId: session.id },
+        {
+          $setOnInsert: {
+            stripeSessionId: session.id,
+            paymentIntentId: session.payment_intent,
+            userId,
+            customerEmail,
+            amountTotal: session.amount_total,
+            currency: session.currency,
+            paymentStatus: session.payment_status,
+            productName: "PizzaHub Premium Lifetime",
+            createdAt: new Date(),
+          },
+        },
+        { upsert: true },
+      );
+
+      // 6. Activate Premium Lifetime
+      await db.collection("user").updateOne(
+        { _id: vendor._id },
+        {
+          $set: {
+            subscriptionPlan: "premium",
+            subscriptionExpiresAt: null,
+            premiumActivatedAt: new Date(),
+          },
+        },
+      );
+
+      console.log("Premium activated through Stripe Webhook:", userId);
+    }
+
+    return res.send({ received: true });
+  } catch (error) {
+    console.error("Stripe Webhook Processing Error:", error);
+
+    return res.status(500).send("Webhook processing failed");
+  }
+});
 
 const startServer = async () => {
   await connectToMongoDB();
