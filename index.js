@@ -3,9 +3,14 @@ import { MongoClient, ObjectId } from "mongodb";
 import cors from "cors";
 import dotenv from "dotenv";
 import multer from "multer";
+import Stripe from "stripe";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 dotenv.config();
+if (!process.env.STRIPE_SECRET_KEY) {
+  throw new Error("STRIPE_SECRET_KEY is missing from .env");
+}
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const app = express();
 
 const upload = multer({
@@ -43,6 +48,9 @@ export async function connectToMongoDB() {
     await client.connect();
 
     db = client.db("pizzahub");
+    await db
+      .collection("transactions")
+      .createIndex({ stripeSessionId: 1 }, { unique: true });
 
     console.log("MongoDB Connected Successfully!");
 
@@ -663,8 +671,8 @@ app.get(
       // Check whether Premium subscription is currently active
       const isPremium =
         req.user.subscriptionPlan === "premium" &&
-        req.user.subscriptionExpiresAt &&
-        new Date(req.user.subscriptionExpiresAt) > new Date();
+        (!req.user.subscriptionExpiresAt ||
+          new Date(req.user.subscriptionExpiresAt) > new Date());
 
       const [
         totalMenuItems,
@@ -1677,6 +1685,241 @@ app.post(
 
       res.status(500).send({
         message: "Failed to upload image",
+      });
+    }
+  },
+);
+
+/* ================================
+   STRIPE CHECKOUT SESSION
+================================ */
+
+app.post(
+  "/api/vendor/create-checkout-session",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      // Check Stripe configuration
+      if (!process.env.STRIPE_PRICE_ID || !process.env.CLIENT_URL) {
+        return res.status(500).send({
+          success: false,
+          message: "Stripe configuration is missing",
+        });
+      }
+
+      // Check vendor email
+      if (!req.user.email) {
+        return res.status(400).send({
+          success: false,
+          message: "Vendor email is missing",
+        });
+      }
+
+      // Prevent existing Premium vendors from purchasing again
+      if (req.user.subscriptionPlan === "premium") {
+        return res.status(400).send({
+          success: false,
+          message: "You already have a Premium subscription",
+        });
+      }
+
+      const frontendUrl = process.env.CLIENT_URL.replace(/\/$/, "");
+
+      // Create Stripe Checkout Session
+      const checkoutSession = await stripe.checkout.sessions.create({
+        mode: "payment",
+
+        allowed_payment_method_types: ["card"],
+
+        line_items: [
+          {
+            price: process.env.STRIPE_PRICE_ID,
+            quantity: 1,
+          },
+        ],
+
+        customer_email: req.user.email,
+
+        metadata: {
+          userId: req.user._id.toString(),
+          userEmail: req.user.email,
+          plan: "premium",
+        },
+
+        success_url: `${frontendUrl}/success?session_id={CHECKOUT_SESSION_ID}`,
+
+        cancel_url: `${frontendUrl}/dashboard/vendor/subscription?canceled=true`,
+      });
+
+      return res.send({
+        success: true,
+        url: checkoutSession.url,
+      });
+    } catch (error) {
+      console.error("Stripe Checkout Error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Unable to create Stripe Checkout Session",
+      });
+    }
+  },
+);
+
+/* ================================
+   STRIPE PAYMENT VERIFICATION
+================================ */
+
+app.post(
+  "/api/vendor/verify-payment",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const { session_id } = req.body;
+
+      if (!session_id || typeof session_id !== "string") {
+        return res.status(400).send({
+          success: false,
+          message: "Stripe Session ID is required",
+        });
+      }
+
+      if (!process.env.STRIPE_SECRET_KEY || !process.env.STRIPE_PRICE_ID) {
+        return res.status(500).send({
+          success: false,
+          message: "Stripe configuration is missing",
+        });
+      }
+
+      // 1. Retrieve Checkout Session from Stripe
+      const stripeResponse = await fetch(
+        `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(session_id)}`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(
+              `${process.env.STRIPE_SECRET_KEY}:`,
+            ).toString("base64")}`,
+          },
+        },
+      );
+
+      const session = await stripeResponse.json();
+
+      if (!stripeResponse.ok) {
+        console.error("Stripe Session Error:", session);
+
+        return res.status(400).send({
+          success: false,
+          message: "Unable to verify Stripe payment",
+        });
+      }
+
+      // 2. Verify payment status
+      if (
+        session.status !== "complete" ||
+        session.payment_status !== "paid" ||
+        session.mode !== "payment"
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Payment is not completed",
+        });
+      }
+
+      // 3. Verify that this payment belongs to the logged-in vendor
+      const vendorId = req.user._id.toString();
+
+      if (session.metadata?.userId !== vendorId) {
+        return res.status(403).send({
+          success: false,
+          message: "Payment does not belong to this vendor",
+        });
+      }
+
+      const customerEmail =
+        session.customer_details?.email || session.customer_email;
+
+      if (
+        !customerEmail ||
+        customerEmail.toLowerCase() !== req.user.email.toLowerCase()
+      ) {
+        return res.status(403).send({
+          success: false,
+          message: "Customer email verification failed",
+        });
+      }
+
+      // 4. Verify the actual purchased Price ID
+      const lineItemsResponse = await fetch(
+        `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(session_id)}/line_items`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(
+              `${process.env.STRIPE_SECRET_KEY}:`,
+            ).toString("base64")}`,
+          },
+        },
+      );
+
+      const lineItemsData = await lineItemsResponse.json();
+
+      if (
+        !lineItemsResponse.ok ||
+        !lineItemsData.data?.some(
+          (item) => item.price?.id === process.env.STRIPE_PRICE_ID,
+        )
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid Premium product payment",
+        });
+      }
+
+      // 5. Save transaction (idempotent)
+      const transaction = await db.collection("transactions").updateOne(
+        { stripeSessionId: session.id },
+        {
+          $setOnInsert: {
+            stripeSessionId: session.id,
+            paymentIntentId: session.payment_intent,
+            userId: vendorId,
+            customerEmail,
+            amountTotal: session.amount_total,
+            currency: session.currency,
+            paymentStatus: session.payment_status,
+            productName: "PizzaHub Premium Lifetime",
+            createdAt: new Date(),
+          },
+        },
+        { upsert: true },
+      );
+
+      // 6. Activate Premium Lifetime only after verification
+      await db.collection("user").updateOne(
+        { _id: req.user._id },
+        {
+          $set: {
+            subscriptionPlan: "premium",
+            subscriptionExpiresAt: null,
+            premiumActivatedAt: new Date(),
+          },
+        },
+      );
+
+      return res.send({
+        success: true,
+        message: "Premium Lifetime activated successfully",
+        subscriptionPlan: "premium",
+        subscriptionExpiresAt: null,
+      });
+    } catch (error) {
+      console.error("Payment Verification Error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Payment verification failed",
       });
     }
   },
