@@ -1575,6 +1575,7 @@ app.patch(
 );
 
 // Update Own Profile
+//profile check
 app.patch("/api/profile", verifyToken, async (req, res) => {
   try {
     const { name, image, businessName } = req.body;
