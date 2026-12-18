@@ -44,27 +44,60 @@ app.use(
   }),
 );
 
-const client = new MongoClient(process.env.MONGODB_URI);
+app.use(async (req, res, next) => {
+  try {
+    await connectToMongoDB();
+    next();
+  } catch (error) {
+    console.error("Database middleware error:", error);
 
+    res.status(503).send({
+      message: "Database connection unavailable",
+    });
+  }
+});
+
+let client;
 let db;
+let connectionPromise;
 let JWKS;
 
 export async function connectToMongoDB() {
-  try {
-    await client.connect();
+  if (db) return db;
 
-    db = client.db("pizzahub");
-    await db
-      .collection("transactions")
-      .createIndex({ stripeSessionId: 1 }, { unique: true });
+  if (!connectionPromise) {
+    connectionPromise = (async () => {
+      if (!process.env.MONGODB_URI) {
+        throw new Error("MONGODB_URI is missing");
+      }
 
-    console.log("MongoDB Connected Successfully!");
+      if (!client) {
+        client = new MongoClient(process.env.MONGODB_URI);
+      }
 
-    return db;
-  } catch (error) {
-    console.error("MongoDB Connection Failed:", error);
-    process.exit(1);
+      await client.connect();
+
+      db = client.db("pizzahub");
+
+      await db.collection("transactions").createIndex(
+        { stripeSessionId: 1 },
+        { unique: true }
+      );
+
+      console.log("MongoDB Connected Successfully!");
+
+      return db;
+    })().catch((error) => {
+      connectionPromise = null;
+      client = null;
+
+      console.error("MongoDB Connection Failed:", error);
+
+      throw error;
+    });
   }
+
+  return connectionPromise;
 }
 
 // JWT Verification Middleware
@@ -2053,14 +2086,12 @@ app.post("/api/stripe-webhook", async (req, res) => {
   }
 });
 
-const startServer = async () => {
-  await connectToMongoDB();
-
+// Local development only
+if (process.env.NODE_ENV !== "production") {
   app.listen(PORT, () => {
     console.log(`PizzaHub Server running on port ${PORT}`);
   });
-};
+}
 
-startServer();
-
+// Vercel serverless export
 export default app;
